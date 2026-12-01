@@ -10,8 +10,8 @@ android {
         applicationId "br.com.oblivionco.nativeclient"
         minSdk 24
         targetSdk 34
-        versionCode 1
-        versionName "1.0.0-native"
+        versionCode 2
+        versionName "1.0.1-native"
     }
 
     buildTypes {
@@ -30,5 +30,4 @@ android {
 }
 
 dependencies {
-    implementation 'org.bouncycastle:bcprov-jdk15to18:1.78'
 }
