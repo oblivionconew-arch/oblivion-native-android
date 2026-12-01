@@ -150,12 +150,27 @@ public class ConquerClient {
                 GameCrypto gc = new GameCrypto(GameCrypto.INITIAL_KEY.getBytes(StandardCharsets.US_ASCII));
                 gameCrypto = gc;
 
-                // Read ServerKeyPacket (333 bytes)
-                byte[] dhRaw = readExact(gIn, 333);
-                gc.decrypt(dhRaw, 0, dhRaw.length);
-                String tail = new String(dhRaw, dhRaw.length - 8, 8, StandardCharsets.US_ASCII);
-                if (!"TQServer".equals(tail)) {
-                    listener.onError("Falha na cifra inicial do GameServer (tail=" + tail + ").");
+                // Read ServerKeyPacket dynamically until decrypted tail ends with "TQServer"
+                ByteArrayOutputStream dhStream = new ByteArrayOutputStream();
+                byte[] dhTmp = new byte[1024];
+                byte[] dhRaw = null;
+                long dhDeadline = System.currentTimeMillis() + 8000;
+                while (System.currentTimeMillis() < dhDeadline) {
+                    int n = gIn.read(dhTmp);
+                    if (n <= 0) break;
+                    gc.decrypt(dhTmp, 0, n);
+                    dhStream.write(dhTmp, 0, n);
+                    byte[] cur = dhStream.toByteArray();
+                    if (cur.length >= 64) {
+                        String tail = new String(cur, cur.length - 8, 8, StandardCharsets.US_ASCII);
+                        if ("TQServer".equals(tail)) {
+                            dhRaw = cur;
+                            break;
+                        }
+                    }
+                }
+                if (dhRaw == null) {
+                    listener.onError("Falha no handshake DH com GameServer.");
                     disconnect();
                     return;
                 }
@@ -260,12 +275,19 @@ public class ConquerClient {
     private void handlePacket(int type, int len, byte[] pkt) {
         try {
             switch (type) {
-                case 1006: { // HeroInformation
-                    hero.uid = getU32(pkt, 4);
-                    hero.money = getU32(pkt, 16);
-                    hero.cps = getU32(pkt, 24);
-                    // Extract hero name from trailing string list
-                    String foundName = extractHeroName(pkt, len);
+                case 1006: { // CharacterInfo (HeroInformation)
+                    hero.uid = getU32(pkt, 8);
+                    hero.money = getU32(pkt, 22);
+                    hero.cps = getU32(pkt, 30);
+                    if (len > 80) hero.level = pkt[80] & 0xFF;
+                    String foundName = "";
+                    if (len > 151) {
+                        int nLen = pkt[149] & 0xFF;
+                        if (nLen > 0 && nLen <= 32 && 150 + nLen <= len) {
+                            foundName = new String(pkt, 150, nLen, StandardCharsets.ISO_8859_1);
+                        }
+                    }
+                    if (foundName.isEmpty()) foundName = extractHeroName(pkt, len);
                     if (!foundName.isEmpty()) hero.name = foundName;
                     if (!loginConfirmed) {
                         loginConfirmed = true;
