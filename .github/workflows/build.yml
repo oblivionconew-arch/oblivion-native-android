@@ -36,4 +36,4 @@ jobs:
           gh release create v1.0.0-native Oblivion-CO-Native-v1.0.0.apk \
             --title "Oblivion-CO Native Android v1.0.0" \
             --notes "Cliente Android 100% nativo (Login, Mapa Isométrico, Pular, Chat) conectado ao Rayzo.exe." \
-            --clobber || gh release upload v1.0.0-native Oblivion-CO-Native-v1.0.0.apk --clobber
+            || gh release upload v1.0.0-native Oblivion-CO-Native-v1.0.0.apk --clobber
