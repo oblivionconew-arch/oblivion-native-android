@@ -9,6 +9,7 @@ import java.nio.ByteBuffer;
 import java.nio.ByteOrder;
 import java.nio.charset.StandardCharsets;
 import java.security.SecureRandom;
+import java.util.ArrayList;
 import java.util.List;
 import java.util.Map;
 import java.util.concurrent.ConcurrentHashMap;
@@ -20,19 +21,30 @@ public class ConquerClient {
     public static final int AUTH_PORT = 9958;
     public static final String SERVER_NAME = "Oblivion";
 
+    public static final int TYPE_PLAYER = 0;
+    public static final int TYPE_NPC = 1;
+    public static final int TYPE_MONSTER = 2;
+    public static final int TYPE_GUARD = 3;
+    public static final int TYPE_SOB_NPC = 4;
+
     public static class WorldEntity {
         public long uid;
         public String name;
+        public int mesh;
+        public int level;
         public int x, y;
+        public int facing;
         public int hp, maxHp;
-        public int type; // 0=player, 1=npc, 2=monster
+        public int type; // 0=player, 1=npc, 2=monster, 3=guard, 4=sobnpc
         public long lastUpdate;
     }
 
     public static class HeroState {
         public volatile long uid = 0;
         public volatile String name = "";
+        public volatile int mesh = 0;
         public volatile int level = 1;
+        public volatile int cls = 0;
         public volatile int hp = 100, maxHp = 100;
         public volatile int mp = 100, maxMp = 100;
         public volatile int mapId = 1002;
@@ -42,10 +54,32 @@ public class ConquerClient {
         public volatile long cps = 0;
     }
 
+    public static class NpcOption {
+        public final int optionId;
+        public final String text;
+
+        public NpcOption(int optionId, String text) {
+            this.optionId = optionId;
+            this.text = text;
+        }
+    }
+
+    public static class NpcDialog {
+        public long npcUid;
+        public String npcName;
+        public final StringBuilder text = new StringBuilder();
+        public final List<NpcOption> options = new ArrayList<>();
+        public boolean hasInput = false;
+        public int inputMaxLen = 16;
+        public boolean isMessageBox = false;
+    }
+
     public interface Listener {
         void onStatus(String status);
         void onLoggedIn(HeroState hero);
         void onWorldUpdated();
+        void onCombatEvent(long attackerUid, long targetUid, int x, int y, int damage, boolean killed);
+        void onNpcDialog(NpcDialog dialog);
         void onChatMessage(String from, String text, int chatType);
         void onError(String error);
         void onDisconnected(String reason);
@@ -53,6 +87,7 @@ public class ConquerClient {
 
     public final HeroState hero = new HeroState();
     public final Map<Long, WorldEntity> entities = new ConcurrentHashMap<>();
+    public volatile long selectedTargetUid = 0;
 
     private final Listener listener;
     private final ExecutorService sendExec = Executors.newSingleThreadExecutor();
@@ -61,6 +96,8 @@ public class ConquerClient {
     private volatile GameCrypto gameCrypto;
     private volatile boolean running = false;
     private volatile boolean loginConfirmed = false;
+    private volatile NpcDialog pendingDialog = null;
+    private volatile long lastNpcClickedUid = 0;
 
     public ConquerClient(Listener listener) {
         this.listener = listener;
@@ -70,6 +107,8 @@ public class ConquerClient {
         disconnect();
         running = true;
         loginConfirmed = false;
+        selectedTargetUid = 0;
+        pendingDialog = null;
         entities.clear();
 
         new Thread(() -> {
@@ -98,87 +137,63 @@ public class ConquerClient {
                 putU16(authPkt, 2, 1636);
                 byte[] uBytes = username.getBytes(StandardCharsets.ISO_8859_1);
                 System.arraycopy(uBytes, 0, authPkt, 4, Math.min(uBytes.length, 32));
-                byte[] pwEnc = AuthCrypto.encryptPassword(password);
+                byte[] pwEnc = AuthCrypto.loaderEncrypt(password);
                 System.arraycopy(pwEnc, 0, authPkt, 72, 32);
-                byte[] sBytes = SERVER_NAME.getBytes(StandardCharsets.ISO_8859_1);
-                System.arraycopy(sBytes, 0, authPkt, 136, Math.min(sBytes.length, 16));
+                byte[] srvBytes = SERVER_NAME.getBytes(StandardCharsets.US_ASCII);
+                System.arraycopy(srvBytes, 0, authPkt, 136, Math.min(srvBytes.length, 16));
                 byte[] macBytes = "001122334455".getBytes(StandardCharsets.US_ASCII);
-                System.arraycopy(macBytes, 0, authPkt, 152, 12);
+                System.arraycopy(macBytes, 0, authPkt, 152, macBytes.length);
 
                 authCrypto.encrypt(authPkt, authPkt.length);
                 aOut.write(authPkt);
                 aOut.flush();
 
-                byte[] fwdBuf = new byte[128];
-                int fwdRead = aIn.read(fwdBuf);
+                byte[] resp = readExact(aIn, 128);
                 authSock.close();
-                if (fwdRead < 40) {
-                    listener.onError("Resposta invalida do AuthServer.");
-                    return;
-                }
-                authCrypto.decrypt(fwdBuf, fwdRead);
-                long token = getU32(fwdBuf, 4);
-                long ftype = getU32(fwdBuf, 12);
-                int gamePort = getU16(fwdBuf, 16);
-                String gameIp = readCString(fwdBuf, 24, 16);
+                authCrypto.decrypt(resp, resp.length);
 
-                if (ftype == 1) {
-                    listener.onError("Senha incorreta!");
+                long token = getU32(resp, 4);
+                int gamePort = getU16(resp, 16);
+                String gameIp = readCString(resp, 24, 16);
+
+                if (token == 0 || gameIp.isEmpty() || gamePort == 0) {
+                    listener.onError("Login recusado (usuario/senha invalidos ou IP bloqueado).");
                     return;
-                } else if (ftype == 57) {
-                    listener.onError("Conta '" + username + "' nao encontrada!");
-                    return;
-                } else if (ftype == 25) {
-                    listener.onError("Conta banida!");
-                    return;
-                }
-                if (gameIp.isEmpty() || gamePort == 0) {
-                    gameIp = SERVER_HOST;
-                    gamePort = 5816;
                 }
 
-                // 2. GameServer (5816) + DH Key Exchange
-                listener.onStatus("Autenticado! Conectando ao GameServer " + gameIp + ":" + gamePort + "...");
+                // 2. GameServer (5816) with CO2_CORE_DLL.CAST5
+                listener.onStatus("Autenticando no GameServer (" + gameIp + ":" + gamePort + ")...");
                 Socket gs = new Socket();
-                gs.connect(new InetSocketAddress(gameIp, gamePort), 8000);
+                gs.connect(new InetSocketAddress(gameIp, gamePort), 7000);
+                gs.setSoTimeout(8000);
                 gs.setTcpNoDelay(true);
-                gs.setSoTimeout(15000);
                 gameSocket = gs;
                 InputStream gIn = gs.getInputStream();
                 gameOut = gs.getOutputStream();
 
-                GameCrypto gc = new GameCrypto(GameCrypto.INITIAL_KEY.getBytes(StandardCharsets.US_ASCII));
+                GameCrypto gc = new GameCrypto(GameCrypto.INITIAL_KEY);
                 gameCrypto = gc;
 
-                // Read ServerKeyPacket dynamically until decrypted tail ends with "TQServer"
+                // Read DH server key packet (>= 300 bytes)
                 ByteArrayOutputStream dhStream = new ByteArrayOutputStream();
-                byte[] dhTmp = new byte[1024];
-                byte[] dhRaw = null;
-                long dhDeadline = System.currentTimeMillis() + 8000;
-                while (System.currentTimeMillis() < dhDeadline) {
-                    int n = gIn.read(dhTmp);
-                    if (n <= 0) break;
-                    gc.decrypt(dhTmp, 0, n);
-                    dhStream.write(dhTmp, 0, n);
+                byte[] tmp = new byte[2048];
+                while (dhStream.size() < 320) {
+                    int r = gIn.read(tmp);
+                    if (r <= 0) throw new Exception("Conexao encerrada durante handshake DH.");
+                    gc.decrypt(tmp, 0, r);
+                    dhStream.write(tmp, 0, r);
                     byte[] cur = dhStream.toByteArray();
-                    if (cur.length >= 64) {
-                        String tail = new String(cur, cur.length - 8, 8, StandardCharsets.US_ASCII);
-                        if ("TQServer".equals(tail)) {
-                            dhRaw = cur;
-                            break;
-                        }
-                    }
+                    String tail = cur.length >= 8
+                            ? new String(cur, cur.length - 8, 8, StandardCharsets.US_ASCII)
+                            : "";
+                    if ("TQServer".equals(tail)) break;
                 }
-                if (dhRaw == null) {
-                    listener.onError("Falha no handshake DH com GameServer.");
-                    disconnect();
-                    return;
-                }
+                byte[] dhRaw = dhStream.toByteArray();
 
-                // Parse ServerKeyPacket
-                int pos = 11;
-                pos += 4; // total size
-                int junkLen = (int) getU32(dhRaw, pos); pos += 4 + junkLen;
+                // Parse ServerDH packet: 11 junk + 4 len + 4 junkLen + junk + iv2 + iv1 + P + G + srvPub
+                int pos = 11 + 4;
+                int junkLen = (int) getU32(dhRaw, pos);
+                pos += 4 + junkLen;
                 int iv2Len = (int) getU32(dhRaw, pos); pos += 4;
                 byte[] clientIv = new byte[iv2Len];
                 System.arraycopy(dhRaw, pos, clientIv, 0, iv2Len); pos += iv2Len;
@@ -192,28 +207,29 @@ public class ConquerClient {
                 int pubLen = (int) getU32(dhRaw, pos); pos += 4;
                 String srvPubHex = new String(dhRaw, pos, pubLen, StandardCharsets.US_ASCII);
 
-                GameCrypto.DhResult dh = GameCrypto.computeDiffieHellman(pHex, gHex, srvPubHex);
+                GameCrypto.DhResult dh = GameCrypto.computeDh(pHex, gHex, srvPubHex);
 
-                // Send Client DH packet
+                // Build Client DH reply (11 junk + 4(156) + 4(12) + 12 junk + 4(128) + 128 hex + TQClient)
                 SecureRandom rng = new SecureRandom();
-                byte[] pad = new byte[11]; rng.nextBytes(pad);
-                byte[] junk = new byte[12]; rng.nextBytes(junk);
-                ByteArrayOutputStream dhOut = new ByteArrayOutputStream();
-                dhOut.write(pad);
-                dhOut.write(u32Bytes(4 + 12 + 4 + 128 + 8));
-                dhOut.write(u32Bytes(12));
-                dhOut.write(junk);
-                dhOut.write(u32Bytes(128));
-                dhOut.write(dh.clientPublicKeyHex.getBytes(StandardCharsets.US_ASCII));
-                dhOut.write("TQClient".getBytes(StandardCharsets.US_ASCII));
-                byte[] dhCliBytes = dhOut.toByteArray();
+                byte[] j11 = new byte[11];
+                byte[] j12 = new byte[12];
+                rng.nextBytes(j11);
+                rng.nextBytes(j12);
+                byte[] pubAscii = dh.clientPublicHex.getBytes(StandardCharsets.US_ASCII);
+                ByteArrayOutputStream dhCli = new ByteArrayOutputStream();
+                dhCli.write(j11);
+                dhCli.write(u32Bytes(156));
+                dhCli.write(u32Bytes(12));
+                dhCli.write(j12);
+                dhCli.write(u32Bytes(pubAscii.length));
+                dhCli.write(pubAscii);
+                dhCli.write("TQClient".getBytes(StandardCharsets.US_ASCII));
+                byte[] dhCliBytes = dhCli.toByteArray();
                 gc.encrypt(dhCliBytes, 0, dhCliBytes.length);
                 gameOut.write(dhCliBytes);
                 gameOut.flush();
 
                 // Switch to negotiated CAST5 key + IVs
-                // Server calls SetIvs(_clientIv, _serverIv) -> server encrypt uses _clientIv, decrypt uses _serverIv.
-                // So client encrypt uses _serverIv, decrypt uses _clientIv!
                 gc.setKey(dh.sharedCastKey);
                 gc.setIvs(serverIv, clientIv);
 
@@ -230,6 +246,7 @@ public class ConquerClient {
 
                 listener.onStatus("Entrando no mundo de Oblivion-CO...");
                 gs.setSoTimeout(0);
+                startKeepAliveLoop();
 
                 // 3. Receive loop
                 byte[] rxTmp = new byte[8192];
@@ -246,7 +263,7 @@ public class ConquerClient {
                         int pLen2 = getU16(buf, off);
                         int pType = getU16(buf, off + 2);
                         int fullLen = pLen2 + 8;
-                        if (pLen2 < 4 || fullLen > 32768) {
+                        if (pLen2 < 4 || fullLen > 65536) {
                             off = buf.length;
                             break;
                         }
@@ -272,14 +289,31 @@ public class ConquerClient {
         }, "ConquerNetThread").start();
     }
 
+    private void startKeepAliveLoop() {
+        new Thread(() -> {
+            while (running) {
+                try {
+                    Thread.sleep(15000);
+                    if (running && loginConfirmed && hero.uid != 0) {
+                        sendPing();
+                    }
+                } catch (InterruptedException ignored) {
+                    break;
+                }
+            }
+        }, "ConquerPingThread").start();
+    }
+
     private void handlePacket(int type, int len, byte[] pkt) {
         try {
             switch (type) {
                 case 1006: { // CharacterInfo (HeroInformation)
                     hero.uid = getU32(pkt, 8);
+                    hero.mesh = (int) getU32(pkt, 14);
                     hero.money = getU32(pkt, 22);
                     hero.cps = getU32(pkt, 30);
                     if (len > 80) hero.level = pkt[80] & 0xFF;
+                    if (len > 81) hero.cls = pkt[81] & 0xFF;
                     String foundName = "";
                     if (len > 151) {
                         int nLen = pkt[149] & 0xFF;
@@ -321,12 +355,20 @@ public class ConquerClient {
                                 hero.y = newY;
                             }
                             entities.clear();
+                            selectedTargetUid = 0;
+                            if (actId == 74) {
+                                sendAction(114, 0, hero.x, hero.y); // GetSurroundings
+                            }
                             if (!loginConfirmed && hero.uid != 0) {
                                 loginConfirmed = true;
                                 listener.onLoggedIn(hero);
                             }
                             listener.onWorldUpdated();
                         }
+                    } else if (actId == 135) { // RemoveEntity
+                        entities.remove(uid);
+                        if (selectedTargetUid == uid) selectedTargetUid = 0;
+                        listener.onWorldUpdated();
                     } else if (actId == 137) { // Jump
                         int jx = (dwParam & 0xFFFF);
                         int jy = ((dwParam >>> 16) & 0xFFFF);
@@ -337,9 +379,21 @@ public class ConquerClient {
                             hero.facing = facing;
                         } else {
                             WorldEntity e = entities.get(uid);
-                            if (e != null) { e.x = jx; e.y = jy; e.lastUpdate = System.currentTimeMillis(); }
+                            if (e != null) {
+                                e.x = jx;
+                                e.y = jy;
+                                e.facing = facing;
+                                e.lastUpdate = System.currentTimeMillis();
+                            }
                         }
                         listener.onWorldUpdated();
+                    } else if (actId == 145) { // Die
+                        WorldEntity e = entities.get(uid);
+                        if (e != null) {
+                            e.hp = 0;
+                            if (e.type == TYPE_MONSTER) entities.remove(uid);
+                            listener.onWorldUpdated();
+                        }
                     }
                     break;
                 }
@@ -358,6 +412,7 @@ public class ConquerClient {
                         if (e != null) {
                             e.x += delta[0];
                             e.y += delta[1];
+                            e.facing = dir;
                             e.lastUpdate = System.currentTimeMillis();
                         }
                     }
@@ -379,39 +434,232 @@ public class ConquerClient {
                     }
                     break;
                 }
-                case 2030: { // NpcSpawn
-                    if (len >= 20) {
-                        long uid = getU32(pkt, 4);
-                        int nx = getU16(pkt, 12);
-                        int ny = getU16(pkt, 14);
+                case 10017: { // UpdateProto (Protobuf)
+                    int protoLen = Math.max(0, len - 4);
+                    ProtoCodec.Fields f = ProtoCodec.decode(pkt, 4, protoLen);
+                    long uid = f.getLong(2, 0);
+                    List<byte[]> flags = f.getBytesList(3);
+                    for (byte[] item : flags) {
+                        ProtoCodec.Fields uf = ProtoCodec.decode(item, 0, item.length);
+                        int uType = uf.getInt(1, -1);
+                        long val = uf.getLong(2, 0);
+                        if (uid == hero.uid) {
+                            switch (uType) {
+                                case 0: hero.hp = (int) val; break;
+                                case 1: hero.maxHp = Math.max(1, (int) val); break;
+                                case 2: hero.mp = (int) val; break;
+                                case 3: hero.maxMp = Math.max(1, (int) val); break;
+                                case 4: hero.money = val; break;
+                                case 12: hero.level = (int) val; break;
+                                case 29: hero.cps = val; break;
+                            }
+                        } else {
+                            WorldEntity e = entities.get(uid);
+                            if (e != null && uType == 0) {
+                                e.hp = (int) val;
+                                if (e.hp > e.maxHp) e.maxHp = e.hp;
+                            }
+                        }
+                    }
+                    listener.onWorldUpdated();
+                    break;
+                }
+                case 2030: { // NpcSpawnProto (Protobuf)
+                    int protoLen = Math.max(0, len - 4);
+                    ProtoCodec.Fields f = ProtoCodec.decode(pkt, 4, protoLen);
+                    long uid = f.getLong(2, 0);
+                    int nx = f.getInt(4, 0);
+                    int ny = f.getInt(5, 0);
+                    int mesh = f.getInt(6, 0);
+                    List<byte[]> nameBytes = f.getBytesList(9);
+                    String name = !nameBytes.isEmpty()
+                            ? new String(nameBytes.get(0), StandardCharsets.ISO_8859_1).trim()
+                            : "NPC #" + uid;
+                    if (uid > 0 && nx > 0 && ny > 0) {
                         WorldEntity npc = new WorldEntity();
                         npc.uid = uid;
                         npc.x = nx;
                         npc.y = ny;
-                        npc.type = 1;
-                        npc.name = "NPC #" + uid;
+                        npc.mesh = mesh;
+                        npc.type = TYPE_NPC;
+                        npc.name = name.isEmpty() ? ("NPC #" + uid) : name;
+                        npc.hp = 100;
+                        npc.maxHp = 100;
                         npc.lastUpdate = System.currentTimeMillis();
                         entities.put(uid, npc);
                         listener.onWorldUpdated();
                     }
                     break;
                 }
-                case 10014: { // EntitySpawn
-                    if (len >= 60) {
-                        long uid = getU32(pkt, 8);
-                        if (uid != 0 && uid != hero.uid) {
-                            int ex = getU16(pkt, 52);
-                            int ey = getU16(pkt, 54);
-                            if (ex > 0 && ex < 2000 && ey > 0 && ey < 2000) {
-                                WorldEntity ent = new WorldEntity();
-                                ent.uid = uid;
-                                ent.x = ex;
-                                ent.y = ey;
-                                ent.type = (uid >= 1000000) ? 0 : 2;
-                                ent.name = extractEntityName(pkt, len, uid);
-                                ent.lastUpdate = System.currentTimeMillis();
-                                entities.put(uid, ent);
-                                listener.onWorldUpdated();
+                case 1109: { // SobNpcSpawnProto (Protobuf)
+                    int protoLen = Math.max(0, len - 4);
+                    ProtoCodec.Fields f = ProtoCodec.decode(pkt, 4, protoLen);
+                    long uid = f.getLong(1, 0);
+                    int maxHp = f.getInt(4, 100);
+                    int hp = f.getInt(5, maxHp);
+                    int sx = f.getInt(6, 0);
+                    int sy = f.getInt(7, 0);
+                    int mesh = f.getInt(8, 0);
+                    List<byte[]> nameBytes = f.getBytesList(12);
+                    String name = !nameBytes.isEmpty()
+                            ? new String(nameBytes.get(0), StandardCharsets.ISO_8859_1).trim()
+                            : "Alvo #" + uid;
+                    if (uid > 0 && sx > 0 && sy > 0) {
+                        WorldEntity ent = new WorldEntity();
+                        ent.uid = uid;
+                        ent.x = sx;
+                        ent.y = sy;
+                        ent.mesh = mesh;
+                        ent.hp = hp;
+                        ent.maxHp = Math.max(1, maxHp);
+                        ent.type = TYPE_SOB_NPC;
+                        ent.name = name.isEmpty() ? ("Alvo #" + uid) : name;
+                        ent.lastUpdate = System.currentTimeMillis();
+                        entities.put(uid, ent);
+                        listener.onWorldUpdated();
+                    }
+                    break;
+                }
+                case 10014: { // PlayerProto (Protobuf)
+                    int protoLen = Math.max(0, len - 4);
+                    ProtoCodec.Fields f = ProtoCodec.decode(pkt, 4, protoLen);
+                    int mesh = f.getInt(1, 0);
+                    long uid = f.getLong(2, 0);
+                    int hp = f.getInt(23, 0);
+                    int monsterLvl = f.getInt(26, 0);
+                    int ex = f.getInt(27, 0);
+                    int ey = f.getInt(28, 0);
+                    int facing = f.getInt(30, 0);
+                    int lvl = f.getInt(35, 1);
+                    List<byte[]> nameBytes = f.getBytesList(97);
+                    String name = "";
+                    for (byte[] nb : nameBytes) {
+                        if (nb.length > 0) {
+                            name = new String(nb, StandardCharsets.ISO_8859_1).trim();
+                            if (!name.isEmpty()) break;
+                        }
+                    }
+
+                    if (uid == hero.uid) {
+                        if (hp > 0) {
+                            hero.hp = hp;
+                            if (hp > hero.maxHp) hero.maxHp = hp;
+                        }
+                        if (ex > 0 && ey > 0) {
+                            hero.x = ex;
+                            hero.y = ey;
+                        }
+                        if (lvl > 0) hero.level = lvl;
+                        listener.onWorldUpdated();
+                    } else if (uid > 0 && ex > 0 && ey > 0) {
+                        WorldEntity ent = entities.get(uid);
+                        if (ent == null) ent = new WorldEntity();
+                        ent.uid = uid;
+                        ent.mesh = mesh;
+                        ent.x = ex;
+                        ent.y = ey;
+                        ent.facing = facing;
+                        ent.level = monsterLvl > 0 ? monsterLvl : lvl;
+                        if (hp > 0) {
+                            ent.hp = hp;
+                            if (hp > ent.maxHp) ent.maxHp = hp;
+                        }
+                        if (name.startsWith("Guard") || mesh == 900) {
+                            ent.type = TYPE_GUARD;
+                        } else if (uid >= 1000000) {
+                            ent.type = TYPE_PLAYER;
+                        } else {
+                            ent.type = TYPE_MONSTER;
+                        }
+                        ent.name = name.isEmpty() ? ("Mob #" + uid) : name;
+                        ent.lastUpdate = System.currentTimeMillis();
+                        entities.put(uid, ent);
+                        listener.onWorldUpdated();
+                    }
+                    break;
+                }
+                case 1022: { // AttackProto (Protobuf)
+                    int protoLen = Math.max(0, len - 4);
+                    ProtoCodec.Fields f = ProtoCodec.decode(pkt, 4, protoLen);
+                    long attacker = f.getLong(4, 0);
+                    long attacked = f.getLong(5, 0);
+                    int ax = f.getInt(7, 0);
+                    int ay = f.getInt(8, 0);
+                    int atkType = f.getInt(13, 0);
+                    int dmg = f.getInt(15, 0);
+                    boolean killed = (atkType == 14); // Death
+                    if (attacked > 0) {
+                        WorldEntity target = entities.get(attacked);
+                        if (target != null) {
+                            if (dmg > 0) target.hp = Math.max(0, target.hp - dmg);
+                            if (killed) target.hp = 0;
+                        } else if (attacked == hero.uid && dmg > 0) {
+                            hero.hp = Math.max(0, hero.hp - dmg);
+                        }
+                    }
+                    listener.onCombatEvent(attacker, attacked, ax, ay, dmg, killed);
+                    listener.onWorldUpdated();
+                    break;
+                }
+                case 1105: { // SpellUseSkill (Protobuf)
+                    int protoLen = Math.max(0, len - 4);
+                    ProtoCodec.Fields f = ProtoCodec.decode(pkt, 4, protoLen);
+                    long attacker = f.getLong(1, 0);
+                    int sx = f.getInt(3, hero.x);
+                    int sy = f.getInt(4, hero.y);
+                    List<byte[]> targets = f.getBytesList(10);
+                    for (byte[] tb : targets) {
+                        ProtoCodec.Fields df = ProtoCodec.decode(tb, 0, tb.length);
+                        long tid = df.getLong(1, 0);
+                        int dmg = df.getInt(2, 0);
+                        WorldEntity target = entities.get(tid);
+                        int tx = sx, ty = sy;
+                        if (target != null) {
+                            tx = target.x; ty = target.y;
+                            if (dmg > 0) target.hp = Math.max(0, target.hp - dmg);
+                        }
+                        listener.onCombatEvent(attacker, tid, tx, ty, dmg, false);
+                    }
+                    listener.onWorldUpdated();
+                    break;
+                }
+                case 2032: { // NpcReply (binary: OptionID@14, InteractType@15, DontDisplay@16, TextLen@17, Text@18)
+                    if (len >= 18) {
+                        int optId = pkt[14] & 0xFF;
+                        int itype = pkt[15] & 0xFF;
+                        int tlen = pkt[17] & 0xFF;
+                        String rawTxt = (tlen > 0 && 18 + tlen <= len)
+                                ? new String(pkt, 18, tlen, StandardCharsets.ISO_8859_1).replace('~', ' ')
+                                : "";
+                        if (itype == 4) { // Avatar -> start fresh dialog
+                            pendingDialog = createNewDialog();
+                        } else if (pendingDialog == null) {
+                            pendingDialog = createNewDialog();
+                        }
+                        if (itype == 1 && !rawTxt.isEmpty()) { // Dialog text
+                            if (pendingDialog.text.length() > 0) pendingDialog.text.append('\n');
+                            pendingDialog.text.append(rawTxt);
+                        } else if (itype == 2 && !rawTxt.isEmpty()) { // Option
+                            pendingDialog.options.add(new NpcOption(optId, rawTxt));
+                        } else if (itype == 3) { // Input prompt
+                            pendingDialog.hasInput = true;
+                            if (!rawTxt.isEmpty()) {
+                                if (pendingDialog.text.length() > 0) pendingDialog.text.append('\n');
+                                pendingDialog.text.append(rawTxt);
+                            }
+                        } else if (itype == 6) { // MessageBox
+                            NpcDialog mb = createNewDialog();
+                            mb.isMessageBox = true;
+                            mb.text.append(rawTxt);
+                            mb.options.add(new NpcOption(255, "OK"));
+                            mb.options.add(new NpcOption(0, "Cancelar"));
+                            pendingDialog = null;
+                            listener.onNpcDialog(mb);
+                        } else if (itype == 100) { // Finish
+                            NpcDialog done = pendingDialog;
+                            pendingDialog = null;
+                            if (done != null && (done.text.length() > 0 || !done.options.isEmpty())) {
+                                listener.onNpcDialog(done);
                             }
                         }
                     }
@@ -422,6 +670,25 @@ public class ConquerClient {
             }
         } catch (Exception ignored) {
         }
+    }
+
+    private NpcDialog createNewDialog() {
+        NpcDialog d = new NpcDialog();
+        d.npcUid = lastNpcClickedUid;
+        WorldEntity ent = entities.get(lastNpcClickedUid);
+        d.npcName = (ent != null && ent.name != null) ? ent.name : "NPC";
+        return d;
+    }
+
+    public void sendPing() {
+        byte[] pkt = new byte[112];
+        putU16(pkt, 0, 104);
+        putU16(pkt, 2, 1009);
+        putU32(pkt, 4, System.currentTimeMillis() & 0x7FFFFFFFL);
+        putU32(pkt, 8, hero.uid);
+        pkt[20] = 27; // ItemUsage.Ping
+        System.arraycopy("TQClient".getBytes(StandardCharsets.US_ASCII), 0, pkt, 104, 8);
+        sendRawEncrypted(pkt);
     }
 
     public void sendWalk(int dir) {
@@ -444,32 +711,127 @@ public class ConquerClient {
 
     public void sendJump(int targetX, int targetY) {
         if (!running || hero.uid == 0) return;
-        int dx = targetX - hero.x;
-        int dy = targetY - hero.y;
+        int oldX = hero.x;
+        int oldY = hero.y;
+        int dx = targetX - oldX;
+        int dy = targetY - oldY;
         int facing = angleFromDelta(dx, dy);
         long dwParam = (targetX & 0xFFFFL) | ((targetY & 0xFFFFL) << 16);
 
+        // Server reads NewX(7)/NewY(8) as target destination, and wParam1(14)/wParam2(15) as origin!
         ByteArrayOutputStream pb = new ByteArrayOutputStream();
         ProtoCodec.writeTagVarint(pb, 1, hero.uid);
         ProtoCodec.writeTagVarint(pb, 3, dwParam);
         ProtoCodec.writeTagVarint(pb, 5, 0);
-        ProtoCodec.writeTagVarint(pb, 7, hero.x);
-        ProtoCodec.writeTagVarint(pb, 8, hero.y);
+        ProtoCodec.writeTagVarint(pb, 7, targetX);
+        ProtoCodec.writeTagVarint(pb, 8, targetY);
         ProtoCodec.writeTagVarint(pb, 9, System.currentTimeMillis() & 0x7FFFFFFFL);
         ProtoCodec.writeTagVarint(pb, 10, 0);
         ProtoCodec.writeTagVarint(pb, 12, 137); // Jump
         ProtoCodec.writeTagVarint(pb, 13, facing);
-        ProtoCodec.writeTagVarint(pb, 14, targetX);
-        ProtoCodec.writeTagVarint(pb, 15, targetY);
+        ProtoCodec.writeTagVarint(pb, 14, oldX);
+        ProtoCodec.writeTagVarint(pb, 15, oldY);
         ProtoCodec.writeTagVarint(pb, 16, 0);
         ProtoCodec.writeTagVarint(pb, 22, 0);
         ProtoCodec.writeTagVarint(pb, 23, 0);
+        ProtoCodec.writeTagBytes(pb, 24, new byte[0]);
         sendProtoPacket(10010, pb.toByteArray());
 
         hero.x = targetX;
         hero.y = targetY;
         hero.facing = facing;
         listener.onWorldUpdated();
+    }
+
+    public void sendUsePortal(int px, int py) {
+        if (!running || hero.uid == 0) return;
+        long dwParam = (px & 0xFFFFL) | ((py & 0xFFFFL) << 16);
+        sendAction(85, dwParam, px, py);
+    }
+
+    public void sendNpcClick(long npcUid) {
+        if (!running || hero.uid == 0 || npcUid <= 0) return;
+        lastNpcClickedUid = npcUid;
+        pendingDialog = null;
+        ByteArrayOutputStream pb = new ByteArrayOutputStream();
+        ProtoCodec.writeTagVarint(pb, 1, 0);
+        ProtoCodec.writeTagVarint(pb, 2, npcUid);
+        ProtoCodec.writeTagVarint(pb, 3, 0);
+        ProtoCodec.writeTagVarint(pb, 4, 0);
+        sendProtoPacket(2031, pb.toByteArray());
+    }
+
+    public void sendNpcOption(int optionId, int interactType, String input) {
+        if (!running || hero.uid == 0) return;
+        byte[] inBytes = (input != null && !input.isEmpty())
+                ? input.getBytes(StandardCharsets.ISO_8859_1)
+                : new byte[0];
+        int inLen = Math.min(inBytes.length, 250);
+        int payloadLen = Math.max(21 + inLen, 28);
+        byte[] pkt = new byte[payloadLen + 8];
+        putU16(pkt, 0, payloadLen);
+        putU16(pkt, 2, 2032);
+        putU32(pkt, 4, System.currentTimeMillis() & 0x7FFFFFFFL);
+        pkt[14] = (byte) (optionId & 0xFF);
+        pkt[15] = (byte) (interactType & 0xFF);
+        pkt[16] = 1;
+        pkt[17] = (byte) inLen;
+        if (inLen > 0) System.arraycopy(inBytes, 0, pkt, 18, inLen);
+        System.arraycopy("TQClient".getBytes(StandardCharsets.US_ASCII), 0, pkt, payloadLen, 8);
+        sendRawEncrypted(pkt);
+    }
+
+    public void sendAttack(WorldEntity target, int spellId) {
+        if (!running || hero.uid == 0) return;
+        long targetUid = target != null ? target.uid : 0;
+        int tx = target != null ? target.x : (hero.x + dirDelta(hero.facing)[0]);
+        int ty = target != null ? target.y : (hero.y + dirDelta(hero.facing)[1]);
+        int atkType = (spellId > 0) ? 24 : 2; // 2=Physical Melee, 24=Magic
+
+        long now = System.currentTimeMillis() & 0x7FFFFFFFL;
+        ByteArrayOutputStream pb = new ByteArrayOutputStream();
+        ProtoCodec.writeTagVarint(pb, 1, now);
+        ProtoCodec.writeTagVarint(pb, 2, now);
+        ProtoCodec.writeTagVarint(pb, 4, hero.uid);
+        ProtoCodec.writeTagVarint(pb, 5, targetUid);
+        ProtoCodec.writeTagVarint(pb, 7, tx);
+        ProtoCodec.writeTagVarint(pb, 8, ty);
+        ProtoCodec.writeTagVarint(pb, 13, atkType);
+        ProtoCodec.writeTagVarint(pb, 15, spellId);
+        ProtoCodec.writeTagVarint(pb, 16, 0);
+        ProtoCodec.writeTagVarint(pb, 17, 0);
+        ProtoCodec.writeTagVarint(pb, 19, spellId);
+        ProtoCodec.writeTagVarint(pb, 25, 0);
+        ProtoCodec.writeTagVarint(pb, 26, 0);
+        sendProtoPacket(1022, pb.toByteArray());
+    }
+
+    public WorldEntity findNearestAttackable(int maxRange) {
+        WorldEntity best = null;
+        int bestDist = Integer.MAX_VALUE;
+        for (WorldEntity e : entities.values()) {
+            if (e.type != TYPE_MONSTER && e.type != TYPE_SOB_NPC && e.type != TYPE_PLAYER) continue;
+            int d = Math.max(Math.abs(e.x - hero.x), Math.abs(e.y - hero.y));
+            if (d <= maxRange && d < bestDist) {
+                bestDist = d;
+                best = e;
+            }
+        }
+        return best;
+    }
+
+    public WorldEntity findNearestNpc(int maxRange) {
+        WorldEntity best = null;
+        int bestDist = Integer.MAX_VALUE;
+        for (WorldEntity e : entities.values()) {
+            if (e.type != TYPE_NPC) continue;
+            int d = Math.max(Math.abs(e.x - hero.x), Math.abs(e.y - hero.y));
+            if (d <= maxRange && d < bestDist) {
+                bestDist = d;
+                best = e;
+            }
+        }
+        return best;
     }
 
     public void sendAction(int actionId, long dwParam, int x, int y) {
@@ -488,6 +850,7 @@ public class ConquerClient {
         ProtoCodec.writeTagVarint(pb, 16, 0);
         ProtoCodec.writeTagVarint(pb, 22, 0);
         ProtoCodec.writeTagVarint(pb, 23, 0);
+        ProtoCodec.writeTagBytes(pb, 24, new byte[0]);
         sendProtoPacket(10010, pb.toByteArray());
     }
 
@@ -560,11 +923,9 @@ public class ConquerClient {
     }
 
     public static int angleFromDelta(int dx, int dy) {
-        double a = Math.atan2(dy, dx); // radians
-        // Map atan2 to Conquer 0..7 (0=S(+y), 2=W(-x), 4=N(-y), 6=E(+x))
+        double a = Math.atan2(dy, dx);
         double deg = Math.toDegrees(a);
         if (deg < 0) deg += 360;
-        // 90=S(0), 135=SW(1), 180=W(2), 225=NW(3), 270=N(4), 315=NE(5), 0=E(6), 45=SE(7)
         int sector = (int) Math.round((deg - 90.0) / 45.0);
         return ((sector % 8) + 8) % 8;
     }
@@ -584,7 +945,6 @@ public class ConquerClient {
     }
 
     private static String extractHeroName(byte[] pkt, int len) {
-        // Scan trailing printable ASCII name from end of 1006 packet
         for (int i = len - 2; i >= Math.max(80, len - 64); i--) {
             int slen = pkt[i] & 0xFF;
             if (slen >= 2 && slen <= 16 && i + 1 + slen <= len) {
@@ -600,21 +960,6 @@ public class ConquerClient {
             }
         }
         return "";
-    }
-
-    private static String extractEntityName(byte[] pkt, int len, long uid) {
-        for (int i = len - 2; i >= Math.max(60, len - 40); i--) {
-            int slen = pkt[i] & 0xFF;
-            if (slen >= 2 && slen <= 20 && i + 1 + slen <= len) {
-                boolean ok = true;
-                for (int j = 0; j < slen; j++) {
-                    int c = pkt[i + 1 + j] & 0xFF;
-                    if (c < 32 || c > 126) { ok = false; break; }
-                }
-                if (ok) return new String(pkt, i + 1, slen, StandardCharsets.US_ASCII);
-            }
-        }
-        return (uid >= 1000000 ? "Player " : "Mob ") + uid;
     }
 
     private static byte[] readExact(InputStream in, int n) throws Exception {
