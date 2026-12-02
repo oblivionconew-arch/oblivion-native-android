@@ -137,7 +137,7 @@ public class ConquerClient {
                 putU16(authPkt, 2, 1636);
                 byte[] uBytes = username.getBytes(StandardCharsets.ISO_8859_1);
                 System.arraycopy(uBytes, 0, authPkt, 4, Math.min(uBytes.length, 32));
-                byte[] pwEnc = AuthCrypto.loaderEncrypt(password);
+                byte[] pwEnc = AuthCrypto.encryptPassword(password);
                 System.arraycopy(pwEnc, 0, authPkt, 72, 32);
                 byte[] srvBytes = SERVER_NAME.getBytes(StandardCharsets.US_ASCII);
                 System.arraycopy(srvBytes, 0, authPkt, 136, Math.min(srvBytes.length, 16));
@@ -171,7 +171,7 @@ public class ConquerClient {
                 InputStream gIn = gs.getInputStream();
                 gameOut = gs.getOutputStream();
 
-                GameCrypto gc = new GameCrypto(GameCrypto.INITIAL_KEY);
+                GameCrypto gc = new GameCrypto(GameCrypto.INITIAL_KEY.getBytes(StandardCharsets.US_ASCII));
                 gameCrypto = gc;
 
                 // Read DH server key packet (>= 300 bytes)
@@ -207,7 +207,7 @@ public class ConquerClient {
                 int pubLen = (int) getU32(dhRaw, pos); pos += 4;
                 String srvPubHex = new String(dhRaw, pos, pubLen, StandardCharsets.US_ASCII);
 
-                GameCrypto.DhResult dh = GameCrypto.computeDh(pHex, gHex, srvPubHex);
+                GameCrypto.DhResult dh = GameCrypto.computeDiffieHellman(pHex, gHex, srvPubHex);
 
                 // Build Client DH reply (11 junk + 4(156) + 4(12) + 12 junk + 4(128) + 128 hex + TQClient)
                 SecureRandom rng = new SecureRandom();
@@ -215,7 +215,7 @@ public class ConquerClient {
                 byte[] j12 = new byte[12];
                 rng.nextBytes(j11);
                 rng.nextBytes(j12);
-                byte[] pubAscii = dh.clientPublicHex.getBytes(StandardCharsets.US_ASCII);
+                byte[] pubAscii = dh.clientPublicKeyHex.getBytes(StandardCharsets.US_ASCII);
                 ByteArrayOutputStream dhCli = new ByteArrayOutputStream();
                 dhCli.write(j11);
                 dhCli.write(u32Bytes(156));
