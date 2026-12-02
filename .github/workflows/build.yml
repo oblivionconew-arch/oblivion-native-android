@@ -32,8 +32,8 @@ jobs:
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |
-          cp app/build/outputs/apk/debug/app-debug.apk Oblivion-CO-Native-v1.1.0.apk
-          gh release create v1.1.0-native Oblivion-CO-Native-v1.1.0.apk \
-            --title "Oblivion-CO Native Android v1.1.0" \
-            --notes "v1.1.0: Tela de login Oblivion-CO com Salvar Login, mapas reais (.DMap/.map), radar minimapa, NPCs (2030/2031/2032), monstros/players (10014), ataque corpo-a-corpo (1022), Pular (137 corrigido), HP/MP em tempo real (10017) e Chat (1004)." \
-            || gh release upload v1.1.0-native Oblivion-CO-Native-v1.1.0.apk --clobber
+          cp app/build/outputs/apk/debug/app-debug.apk Oblivion-CO-Native-v1.1.1.apk
+          gh release create v1.1.1-native Oblivion-CO-Native-v1.1.1.apk \
+            --title "Oblivion-CO Native Android v1.1.1" \
+            --notes "v1.1.1: Corrige Read timed out no AuthServer (leitura de 48 bytes em vez de 128 fixos) + mapas reais DMaps, Pular (137), NPCs (2030/2031/2032), Ataque (1022), HP/MP (10017) e Chat (1004)." \
+            || gh release upload v1.1.1-native Oblivion-CO-Native-v1.1.1.apk --clobber

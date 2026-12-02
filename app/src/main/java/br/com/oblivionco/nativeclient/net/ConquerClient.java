@@ -148,9 +148,19 @@ public class ConquerClient {
                 aOut.write(authPkt);
                 aOut.flush();
 
-                byte[] resp = readExact(aIn, 128);
+                byte[] resp = new byte[128];
+                int respTotal = 0;
+                while (respTotal < 40) {
+                    int r = aIn.read(resp, respTotal, resp.length - respTotal);
+                    if (r <= 0) break;
+                    respTotal += r;
+                }
                 authSock.close();
-                authCrypto.decrypt(resp, resp.length);
+                if (respTotal < 32) {
+                    listener.onError("Resposta invalida do AuthServer (" + respTotal + " bytes).");
+                    return;
+                }
+                authCrypto.decrypt(resp, respTotal);
 
                 long token = getU32(resp, 4);
                 int gamePort = getU16(resp, 16);
@@ -174,19 +184,19 @@ public class ConquerClient {
                 GameCrypto gc = new GameCrypto(GameCrypto.INITIAL_KEY.getBytes(StandardCharsets.US_ASCII));
                 gameCrypto = gc;
 
-                // Read DH server key packet (>= 300 bytes)
+                // Read DH server key packet (~333 bytes ending with TQServer)
                 ByteArrayOutputStream dhStream = new ByteArrayOutputStream();
                 byte[] tmp = new byte[2048];
-                while (dhStream.size() < 320) {
+                while (dhStream.size() < 512) {
                     int r = gIn.read(tmp);
                     if (r <= 0) throw new Exception("Conexao encerrada durante handshake DH.");
                     gc.decrypt(tmp, 0, r);
                     dhStream.write(tmp, 0, r);
                     byte[] cur = dhStream.toByteArray();
-                    String tail = cur.length >= 8
-                            ? new String(cur, cur.length - 8, 8, StandardCharsets.US_ASCII)
-                            : "";
-                    if ("TQServer".equals(tail)) break;
+                    if (cur.length >= 250) {
+                        String tail = new String(cur, cur.length - 8, 8, StandardCharsets.US_ASCII);
+                        if ("TQServer".equals(tail)) break;
+                    }
                 }
                 byte[] dhRaw = dhStream.toByteArray();
 
